@@ -1,0 +1,358 @@
+# Classplus Offline Helper
+
+A polite Telegram bot + CLI engine that downloads **content from your own
+Classplus account** — courses you've purchased or been granted access to —
+and delivers it to you on Telegram for offline study.
+
+> **What this is:** a convenience tool for *your own* authorized content.
+> **What this is not:** a DRM cracker, a piracy tool, or anything that accesses
+> someone else's account. Read [Ethics & Legality](#ethics--legality) before using.
+
+---
+
+## Features
+
+- 🔐 **Your own session only.** Authenticates with a mobile number + OTP, or a
+  session token from *your* logged-in Classplus client. Nothing crosses user
+  accounts.
+- 📦 **Batch discovery.** List every batch in an org, pick by ID or name fragment.
+- 🌲 **Ordered extraction.** Chapters and items are downloaded sequence-wise,
+  with `001_`, `002_` prefixes so files stay sorted on disk and in chat.
+- ⬇️ **Resume-capable downloads.** HTTP `Range` resume via `.part` files.
+- 🎞 **HLS + AES-128 support.** Segments the manifest your session already holds
+  the key for, decrypts, and remuxes TS → MP4 with `ffmpeg`.
+- 🚫 **DRM-honest.** Widevine / PlayReady / FairPlay items are *detected and
+  skipped*, never cracked. The engine prints `blocked:<scheme>` and moves on.
+- 📊 **Live progress.** Throttled progress bars for both download and upload
+  (bar + percentage + speed), safe against Telegram flood limits.
+- ⏰ **48-hour auto-delete.** Every message the bot sends is scheduled for
+  deletion 48h after upload. The queue survives restarts.
+- 🧾 **Manifest.** Every batch gets a `manifest.json` — full tree, IDs, titles,
+  kinds, DRM classifications, and source URLs.
+- 🤖 **Telegram layer.** Stage-driven, per-user isolated state, polite copy,
+  `/cancel` at any point.
+- 🔧 **Zero-code config.** Everything — base URL, endpoint paths, headers,
+  field-name overrides — is configured from chat via `/setup`. No `.py` file
+  is edited after install.
+- 🖥 **CLI.** Headless mode for scripting or debugging the engine directly.
+
+---
+
+## How it works (pipeline)
+
+```
+Your token ─▶ Auth ─▶ ApiClient ─▶ Resolver ─▶ Downloader ─▶ Telegram
+                                     │            │
+                              chapters/items   resume, HLS,
+                              DRM classify     AES-128, ffmpeg
+```
+
+1. **Auth** — you log in via mobile + OTP, or paste a session token.
+2. **Client** — calls Classplus API endpoints with that token.
+3. **Resolver** — walks the batch tree, fetches per-item URLs, classifies DRM.
+4. **Downloader** — fetches each item with resume + concurrency + progress.
+5. **Bot** — uploads to Telegram, reports progress, schedules 48h deletion.
+
+---
+
+## Requirements
+
+- Python **3.10+**
+- `ffmpeg` on `PATH` (for HLS → MP4 remux)
+- A Telegram bot token from [@BotFather](https://t.me/BotFather)
+- Telegram `api_id` + `api_hash` from https://my.telegram.org
+
+```bash
+# Debian / Ubuntu
+sudo apt install ffmpeg python3-venv
+
+# macOS
+brew install ffmpeg
+```
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/<your-username>/classplus-offline-helper.git
+cd classplus-offline-helper
+
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+pip install -r requirements.txt -r requirements-bot.txt
+```
+
+---
+
+## Configuration
+
+### 1. `.env` — the only manual edit
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and fill in four values:
+
+```env
+TG_API_ID=1234567
+TG_API_HASH=abcdef1234567890abcdef1234567890
+TG_BOT_TOKEN=1234567890:ABCDEFGHIJKLMNOPQRSTUVWXYZ
+TG_ADMIN_ID=123456789          # your Telegram numeric id (from @userinfobot)
+```
+
+`.env` is in `.gitignore` — never commit it.
+
+### 2. Everything else — via `/setup` in chat
+
+Start the bot, then send `/setup` as the admin. The wizard asks, in order:
+
+1. `base_url` — e.g. `https://api.classplusapp.com`
+2. `send_otp`, `verify_otp`, `refresh_token`
+3. `org_batches`, `enrolled`
+4. `batch_detail`, `batch_content`, `item_detail`
+5. `default_headers` — JSON or `skip`
+6. Optional field-name overrides — JSON or `skip`
+
+The wizard stores everything in `.bot_config.json`. The engine loads from that
+file at startup. **No `.py` file is edited after install.**
+
+#### How to capture the endpoint paths
+
+Classplus's API is not public. Capture the paths from **your own logged-in
+session**:
+
+- **Web:** browser devtools → Network → Fetch/XHR → use the site while logged
+  in as yourself → copy the path (everything after the host) from each request.
+- **App:** [mitmproxy](https://mitmproxy.org/) on your device while logged in as
+  yourself.
+
+If the API returns different field names than expected, use the wizard's
+field-override JSON:
+
+```json
+{"field_chapters": ["modules"], "field_items": ["lessons"], "field_batches": ["result.items"]}
+```
+
+### 3. Never commit secrets
+
+`.gitignore` already excludes `.env`, `.session.json`, `.cleanup_queue.json`,
+`.bot_config.json`, and `downloads/`. Keep it that way.
+
+---
+
+## Usage
+
+### Telegram bot
+
+```bash
+python -m bot.main
+```
+
+Then open your bot in Telegram.
+
+**Admin, first time:**
+
+```
+/setup    → wizard: send base_url + endpoint paths + headers
+/status   → check which paths are set
+```
+
+**Any user:**
+
+```
+/start        → welcome + trust-model summary
+              → send 10-digit mobile number, or paste session token
+OTP:          → send the OTP (message is deleted after verification)
+              → send organization code
+              → bot lists batches: 111111 — coma, 222222 — editing, ...
+              → send batch id (or name fragment)
+              → bot downloads, uploads each item with progress
+              → all files auto-delete after 48h
+/cancel       → drop session from memory, reset
+```
+
+### CLI engine
+
+```bash
+# List all batches in an org
+python -m cpengine.cli --token "<session_token>" --org "<org_code>" --list
+
+# Download a batch to ./downloads/
+python -m cpengine.cli --token "<session_token>" --batch 111111
+```
+
+Output lands in `downloads/<batch_id>_<batch_name>/` with a `manifest.json`.
+
+---
+
+## Repository structure
+
+```
+classplus-offline-helper/
+├── README                     ← this file
+├── LICENSE
+├── .gitignore
+├── .env.example
+├── requirements.txt
+├── requirements-bot.txt
+│
+├── cpengine/
+│   ├── __init__.py
+│   ├── settings.py            ← shared JSON config reader
+│   ├── endpoints.py           ← self-loads from .bot_config.json
+│   ├── config.py              ← Config dataclass
+│   ├── models.py              ← Session, Batch, Chapter, Item
+│   ├── fields.py              ← configurable JSON-path field lookup
+│   ├── auth.py                ← token / OTP login, session persistence
+│   ├── client.py              ← API wrapper with retries
+│   ├── resolver.py            ← batch tree → ordered items
+│   ├── drm.py                 ← DRM detection (never cracks)
+│   ├── downloader.py          ← resume, HLS, AES-128, ffmpeg remux
+│   ├── manifest.py            ← manifest.json writer
+│   └── cli.py                 ← headless entry point
+│
+└── bot/
+    ├── __init__.py
+    ├── main.py                ← handlers + pipeline
+    ├── progress.py            ← download/upload progress bars
+    ├── cleanup.py             ← 48h auto-delete queue
+    ├── config_store.py        ← re-export of cpengine.settings
+    ├── setup_wizard.py        ← chat-based config wizard
+    └── auth_flow.py           ← phone/OTP + token login
+```
+
+---
+
+## DRM stance
+
+This tool **does not bypass DRM**. It classifies each item and acts accordingly:
+
+| Scheme              | Behaviour                                  |
+|---------------------|--------------------------------------------|
+| Widevine            | Detected → **skipped** (`blocked:widevine`) |
+| PlayReady           | Detected → **skipped** (`blocked:playready`) |
+| FairPlay            | Detected → **skipped** (`blocked:fairplay`) |
+| HLS AES-128         | **Allowed** — key comes from your session   |
+| Plain MP4 / PDF / zip | **Allowed**                                |
+
+The AES-128 path is legitimate offline use: the key was already delivered to
+your authenticated session, so decrypting it for local playback is just
+caching what you're authorized to watch.
+
+If you need DRM-protected content offline, the legitimate route is the
+platform's own offline download feature inside the app.
+
+---
+
+## 48-hour auto-delete
+
+Every message the bot sends (each uploaded file) is added to
+`.cleanup_queue.json` with a `delete_at` timestamp 48h in the future.
+A background `reaper` task deletes anything past its TTL every 60 seconds.
+
+- The queue persists across restarts.
+- Local copies under `downloads/` are **not** auto-deleted — manage those yourself.
+
+---
+
+## Hosted-bot trust model
+
+OTP login means the **bot operator can see, while your download runs:**
+
+- Your **mobile number** (sent to the OTP endpoint)
+- Your **Classplus session token** (held in the bot's memory in `STATE[user_id]`)
+
+Sessions are **not written to disk** — the bot constructs `Auth(cfg, persist=False)`,
+so `.session.json` is never created for bot logins. They are discarded when you
+`/cancel` or the bot restarts. Your OTP message is deleted from chat immediately
+after verification.
+
+**That does not make the operator harmless.** While your session is live in
+memory, the operator's process can call any API your account can call. This is
+inherent to running OTP login on someone else's server — there is no code fix
+for it.
+
+| Setup | Risk |
+|---|---|
+| **Run your own instance** | You are the operator — no third party sees your session. **Recommended.** |
+| **A bot hosted by someone you personally trust** | That person's process holds your session during the download. Acceptable if you trust them. |
+| **A public bot from a stranger** | **Don't.** A malicious operator can download everything in your account. |
+
+If you **are** the operator of a public instance:
+
+- Never flip `persist=True` for the bot's `Auth`.
+- Never log mobile numbers, tokens, or OTPs. Use `_mask()` when displaying numbers.
+- State the trust model in `/start` (already done).
+- Rate-limit OTP sends per user (60s cooldown, already done).
+- Consider a per-user daily download quota.
+
+---
+
+## Batch listing scope
+
+The bot lists batches by calling the same endpoint the Classplus app calls,
+with **the user's own token**. It does not request elevated data, does not
+bypass authorization, and cannot see anything the user's account cannot see.
+
+If you see a batch in the list that you have **not purchased** and **cannot
+normally open** in the app:
+
+- Do **not** use this bot to download it.
+- Report the gap to Classplus as a security issue.
+
+---
+
+## Limitations
+
+- **Bot upload ceiling is 2 GB.** Larger files are politely declined. The
+  workaround is running Pyrogram as a *user* session (4 GB for premium), which
+  has its own ToS implications — weigh before using.
+- **Endpoints must be captured by you** via `/setup` (one-time, ~15 minutes).
+- **Field names may need overrides** — use the wizard's `field_*` JSON.
+- **Telegram rate limits apply.** Uploads are spaced 0.5s apart; `FloodWait`
+  is slept off and the item is skipped.
+
+---
+
+## Ethics & Legality
+
+This tool is intended **solely for content you are authorized to access**:
+
+- Courses you have **purchased**.
+- Batches you have been **granted access to** by an org or instructor.
+- Content you **own or administer**.
+
+Using it to access content you have not paid for, or another person's account,
+is unauthorized access and is illegal in most jurisdictions (India IT Act
+§65A/66, US DMCA §1201, EU Directive 2001/29/EC, etc.). The code has no
+guardrail preventing misuse — the guardrail is **your** responsible use.
+
+The DRM classifier is deliberately conservative: it refuses widevine /
+playready / fairplay rather than cracking them. Do not modify it to do so.
+
+---
+
+## Contributing
+
+1. Fork the repo
+2. Create a branch: `git checkout -b feature/your-thing`
+3. Keep changes focused; don't add DRM-bypass code
+4. Open a PR with a clear description
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+---
+
+## Disclaimer
+
+Provided as-is, no warranty. You are responsible for compliance with
+Classplus's Terms of Service and all applicable laws in your jurisdiction.
+The authors do not endorse or assist with unauthorized access or DRM
+circumvention.
